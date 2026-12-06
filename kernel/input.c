@@ -8,6 +8,7 @@
 #include "settings.h"
 #include "sound.h"
 #include "xhci.h"
+#include "uhci.h"
 #include "i2chid.h"
 
 int mouse_x, mouse_y, mouse_buttons;
@@ -342,6 +343,8 @@ static int mouse_header(uint8_t b) {
     return 1;
 }
 
+static void pointer_seen(void);
+
 static void mouse_apply(void) {
     /* Sign bits in byte 0 must agree with the high bit of each delta.
      * A mismatch means the three bytes are not one packet.
@@ -364,6 +367,7 @@ static void mouse_apply(void) {
     int changed = btn ^ prev_btn;
     prev_btn = btn;
     mouse_buttons = btn;
+    pointer_seen();
     if (changed & 1) mouse_push((btn & 1) ? MOUSE_LDOWN : MOUSE_LUP);
     if (changed & 2) mouse_push((btn & 2) ? MOUSE_RDOWN : MOUSE_RUP);
 }
@@ -481,6 +485,8 @@ static int ps2_wait_ibf(void) {
     return -1;
 }
 
+static void ps2_mouse_on(void);
+
 static int ps2_cmd64(uint8_t c) {
     if (ps2_wait_ibf()) return -1;
     outb(0x64, c);
@@ -513,6 +519,38 @@ static int ps2_in60(int ms) {
 }
 
 static void irq1_on(void);
+
+/* Turn the auxiliary port back on and ask the mouse to stream packets.
+ * Bringup disables that port, and a USB tablet is not always present. */
+static void ps2_mouse_on(void) {
+    if (ps2_cmd64(0xA8)) {
+        klog("mouse none");
+        return;
+    }
+    if (!ps2_cmd64(0x20)) {
+        int cfg = ps2_in60(20);
+        if (cfg >= 0) {
+            uint8_t next = (uint8_t)(cfg & ~0x20u);
+            if (!ps2_cmd64(0x60)) ps2_out60(next);
+        }
+    }
+    if (ps2_cmd64(0xD4) || ps2_out60(0xF4)) {
+        klog("mouse enable timeout");
+        return;
+    }
+    /* ACK is an auxiliary byte. Read past it so it is not a packet. */
+    (void)ps2_in60(20);
+    klog("mouse on");
+}
+
+/* A failed command used to return with the keyboard left disabled. */
+static void ps2_abandon(const char *why) {
+    klog(why);
+    ps2_cmd64(0xAE);
+    ps2_mouse_on();
+    cmd_active = 0;
+    ps2_poll_ok = 1;
+}
 
 /* Linux i8042 controller init, with every wait capped. 0xAA is off unless
  * KBD_AA is set. 0xFF is skipped when KBD_NO_RESET is set. */
@@ -563,9 +601,7 @@ static void ps2_bringup(int flags) {
         klog(line);
     }
     if (ps2_cmd64(0xAD) || ps2_cmd64(0xA7)) {
-        klog("disable timeout");
-        cmd_active = 0;
-        ps2_poll_ok = 1;
+        ps2_abandon("disable timeout");
         return;
     }
     char line[72];
@@ -590,23 +626,17 @@ static void ps2_bringup(int flags) {
     klog(line);
 
     if (ps2_cmd64(0x20)) {
-        klog("cfg read timeout");
-        cmd_active = 0;
-        ps2_poll_ok = 1;
+        ps2_abandon("cfg read timeout");
         return;
     }
     int cfg = ps2_in60(50);
     if (cfg < 0) {
-        klog("cfg none");
-        cmd_active = 0;
-        ps2_poll_ok = 1;
+        ps2_abandon("cfg none");
         return;
     }
     uint8_t next = (uint8_t)((cfg & ~0x13) | 0x40);
     if (ps2_cmd64(0x60) || ps2_out60(next) || ps2_cmd64(0x20)) {
-        klog("cfg write timeout");
-        cmd_active = 0;
-        ps2_poll_ok = 1;
+        ps2_abandon("cfg write timeout");
         return;
     }
     int back = ps2_in60(50);
@@ -750,6 +780,7 @@ static void ps2_bringup(int flags) {
     line[n] = 0;
     klog(line);
     klog(ps2_acked ? "ready" : "no ack");
+    ps2_mouse_on();
     if (flags & KBD_IRQ) irq1_on();
     cmd_active = 0;
     ps2_poll_ok = 1;
@@ -876,11 +907,20 @@ void input_init(void) {
     pit_init();
     ps2_bringup(0);
     xhci_init();
+    uhci_init();
     if (ps2_acked) xhci_append_status(" ps2");
     i2chid_init();
 }
 
+static void pointer_seen(void) {
+    static int seen;
+    if (seen) return;
+    seen = 1;
+    serial_write("POINTER\n");
+}
+
 void input_set_pointer(int x, int y, int buttons) {
+    pointer_seen();
     mouse_x = x;
     mouse_y = y;
     mouse_clamp();
@@ -898,6 +938,7 @@ void input_set_pointer(int x, int y, int buttons) {
 }
 
 void input_post_mouse(int dx, int dy, int buttons) {
+    pointer_seen();
     usb_mouse_packets++;
     if (dx > 40) dx = 40;
     if (dx < -40) dx = -40;
@@ -920,6 +961,59 @@ void input_post_mouse(int dx, int dy, int buttons) {
     }
     if (changed & 1) mouse_push((btn & 1) ? MOUSE_LDOWN : MOUSE_LUP);
     if (changed & 2) mouse_push((btn & 2) ? MOUSE_RDOWN : MOUSE_RUP);
+}
+
+static const uint8_t hid_set1[256] = {
+    0, 0, 0, 0,
+    0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26,
+    0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D,
+    0x15, 0x2C,
+    0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+    0x1C, 0x01, 0x0E, 0x0F, 0x39, 0x0C, 0x0D, 0x1A, 0x1B, 0x2B, 0x2B,
+    0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3A,
+    0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x57, 0x58,
+    0, 0, 0, 0x52 | 0x80, 0x47 | 0x80, 0x49 | 0x80, 0x53 | 0x80,
+    0x4F | 0x80, 0x51 | 0x80, 0x4D | 0x80, 0x4B | 0x80, 0x50 | 0x80, 0x48 | 0x80,
+    0x45, 0x35 | 0x80, 0x37, 0x4A, 0x4E, 0x1C | 0x80,
+    0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49, 0x52, 0x53
+};
+
+void input_hid_key(uint8_t usage, int release) {
+    if (usage >= 0xE0) return;
+    uint8_t sc = hid_set1[usage];
+    if (!sc) return;
+    input_post_set1((uint8_t)(sc & 0x7F), (sc & 0x80) != 0, release);
+}
+
+void input_hid_keyboard(const uint8_t *report, uint8_t *prev) {
+    static const uint8_t mod_sc[8] = {
+        0x1D, 0x2A, 0x38, 0x5B | 0x80, 0x1D | 0x80, 0x36, 0x38 | 0x80, 0x5C | 0x80
+    };
+    if (report[2] == 1 && report[3] == 1) return;
+    uint8_t mods = report[0];
+    uint8_t old = prev[0];
+    for (int i = 0; i < 8; i++) {
+        int now = (mods >> i) & 1;
+        int was = (old >> i) & 1;
+        if (now == was) continue;
+        uint8_t sc = mod_sc[i];
+        input_post_set1((uint8_t)(sc & 0x7F), (sc & 0x80) != 0, !now);
+    }
+    for (int i = 0; i < 6; i++) {
+        uint8_t k = prev[2 + i];
+        if (k < 4) continue;
+        int still = 0;
+        for (int j = 0; j < 6; j++) if (report[2 + j] == k) still = 1;
+        if (!still && k < 0xE0) input_hid_key(k, 1);
+    }
+    for (int j = 0; j < 6; j++) {
+        uint8_t k = report[2 + j];
+        if (k < 4 || k >= 0xE0) continue;
+        int was = 0;
+        for (int i = 0; i < 6; i++) if (prev[2 + i] == k) was = 1;
+        if (!was) input_hid_key(k, 0);
+    }
+    memcpy(prev, report, 8);
 }
 
 void input_post_scancode(uint8_t scancode) {
@@ -947,6 +1041,7 @@ void input_poll(void) {
         ps2_out60(0xF4);
     }
     xhci_poll();
+    uhci_poll();
     i2chid_poll();
     ps2_drain();
     if (vmm_display_poll())

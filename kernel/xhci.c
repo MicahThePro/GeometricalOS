@@ -244,7 +244,21 @@ static void *halloc(uint32_t size, uint32_t align) {
 /* Zeroed memory from the USB heap; valid after xhci_init. */
 void *xhci_heap_alloc(uint32_t size) { return heap ? halloc(size, 16) : 0; }
 
+static int clflush_ok(void) {
+    static int checked, ok;
+    if (!checked) {
+        uint32_t a, b, c, d;
+        __asm__ volatile ("cpuid"
+                          : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                          : "a"(1));
+        ok = (d & (1u << 19)) != 0;
+        checked = 1;
+    }
+    return ok;
+}
+
 static void flush_range(void *p, uint32_t n) {
+    if (!p || !n || !clflush_ok()) return;
     uintptr_t a = (uintptr_t)p & ~63u;
     uintptr_t end = ((uintptr_t)p + n + 63u) & ~63u;
     for (; a < end; a += 64)
@@ -615,56 +629,6 @@ static int port_reset(Ctrl *hc, int port, int usb3) {
     return speed;
 }
 
-static const uint8_t hid_set1[256] = {
-    0, 0, 0, 0,
-    0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26,
-    0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D,
-    0x15, 0x2C,
-    0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
-    0x1C, 0x01, 0x0E, 0x0F, 0x39, 0x0C, 0x0D, 0x1A, 0x1B, 0x2B, 0x2B,
-    0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3A,
-    0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x57, 0x58,
-    0, 0, 0, 0x52 | 0x80, 0x47 | 0x80, 0x49 | 0x80, 0x53 | 0x80,
-    0x4F | 0x80, 0x51 | 0x80, 0x4D | 0x80, 0x4B | 0x80, 0x50 | 0x80, 0x48 | 0x80,
-    /* 0x53 Num Lock, then keypad / * - + Enter 1-9 0 . */
-    0x45, 0x35 | 0x80, 0x37, 0x4A, 0x4E, 0x1C | 0x80,
-    0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49, 0x52, 0x53
-};
-
-static void post_set1(uint8_t sc, int release) {
-    if (!sc) return;
-    input_post_set1((uint8_t)(sc & 0x7F), (sc & 0x80) != 0, release);
-}
-
-static void hid_keyboard(HidEp *ep) {
-    static const uint8_t mod_sc[8] = {0x1D, 0x2A, 0x38, 0x5B | 0x80, 0x1D | 0x80, 0x36, 0x38 | 0x80, 0x5C | 0x80};
-    /* All 0x01 is the rollover error report. Keep the previous state. */
-    if (ep->report[2] == 1 && ep->report[3] == 1) return;
-    uint8_t mods = ep->report[0];
-    uint8_t old = ep->prev[0];
-    for (int i = 0; i < 8; i++) {
-        int now = (mods >> i) & 1;
-        int was = (old >> i) & 1;
-        if (now == was) continue;
-        post_set1(mod_sc[i], !now);
-    }
-    for (int i = 0; i < 6; i++) {
-        uint8_t k = ep->prev[2 + i];
-        if (k < 4) continue;
-        int still = 0;
-        for (int j = 0; j < 6; j++) if (ep->report[2 + j] == k) still = 1;
-        if (!still && k < 0xE0) post_set1(hid_set1[k], 1);
-    }
-    for (int j = 0; j < 6; j++) {
-        uint8_t k = ep->report[2 + j];
-        if (k < 4 || k >= 0xE0) continue;
-        int was = 0;
-        for (int i = 0; i < 6; i++) if (ep->prev[2 + i] == k) was = 1;
-        if (!was) post_set1(hid_set1[k], 0);
-    }
-    memcpy(ep->prev, ep->report, 8);
-}
-
 static void arm_interrupt(Ctrl *hc, HidEp *ep) {
     memset(ep->report, 0, sizeof(ep->report));
     flush_range(ep->report, sizeof(ep->report));
@@ -694,7 +658,7 @@ static void hid_event(int c, const Trb *ev) {
         flush_range(ep->report, ep->mps);
         if (ep->kind == HID_KBD) {
             kbd_reports++;
-            hid_keyboard(ep);
+            input_hid_keyboard(ep->report, ep->prev);
         } else if (ep->kind == HID_MOUSE) {
             mouse_reports++;
             int dx = (int)(int8_t)ep->report[1];
@@ -1765,7 +1729,7 @@ void xhci_poll(void) {
             if (!ep->repeat_at) { ep->repeat_at = now + 40; continue; }
             if ((int32_t)(now - ep->repeat_at) < 0) continue;
             ep->repeat_at = now + 8;
-            post_set1(hid_set1[held], 0);
+            input_hid_key(held, 0);
         }
     }
 }

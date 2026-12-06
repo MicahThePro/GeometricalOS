@@ -10,7 +10,6 @@
 #include "rtc.h"
 #include "settings.h"
 #include "pci.h"
-#include "xhci.h"
 #include "diag.h"
 #include "nvme.h"
 
@@ -28,6 +27,7 @@ static RtcTime install_clock;
 static int install_timezone;
 static int install_clock_from_rtc;
 static int setup_vm_detected;
+static int accept_any_key;
 
 static int ask_line(const char *marker, const char *heading, const char *prompt,
                     char *buf, int secret);
@@ -187,18 +187,9 @@ static void draw_buttons(const char *primary, const char *secondary) {
 
 static void show_running(void) {
     int on = (int)((timer_ticks() / 5) & 1u);
-    char label[24] = "Keys ";
-    uint32_t n = input_byte_count();
-    char rev[12];
-    int r = 0;
-    if (!n) rev[r++] = '0';
-    while (n && r < 10) { rev[r++] = (char)('0' + n % 10); n /= 10; }
-    int i = 5;
-    while (r) label[i++] = rev[--r];
-    label[i] = 0;
     gfx_fill(16, 16, 16, 16, on ? COL_YELLOW : COL_SETUPBLUE);
-    gfx_fill(40, 12, 120, 18, COL_SETUPBLUE);
-    gfx_text(40, 16, label, on ? COL_YELLOW : COL_WHITE, COL_SETUPBLUE);
+    gfx_fill(40, 12, 88, 18, COL_SETUPBLUE);
+    gfx_text(40, 16, "Running", on ? COL_YELLOW : COL_WHITE, COL_SETUPBLUE);
     present();
 }
 
@@ -233,16 +224,17 @@ static int poll_choice(const char *primary, const char *secondary) {
     }
     KeyEvent k;
     while (input_key(&k)) {
-        if (k.code == 10 || k.code == 13 || k.code == 27) {
-            int choice = k.code == 27 && secondary ? 2 : 1;
-            button_state(choice == 1 ? x1 : x2, y, bw,
-                         choice == 1 ? primary : secondary, 1);
-            present();
-            button_state(choice == 1 ? x1 : x2, y, bw,
-                         choice == 1 ? primary : secondary, 0);
-            present();
-            return choice;
-        }
+        int take = k.code == 10 || k.code == 13 || k.code == 27;
+        if (!take && accept_any_key && k.code) take = 1;
+        if (!take) continue;
+        int choice = k.code == 27 && secondary ? 2 : 1;
+        button_state(choice == 1 ? x1 : x2, y, bw,
+                     choice == 1 ? primary : secondary, 1);
+        present();
+        button_state(choice == 1 ? x1 : x2, y, bw,
+                     choice == 1 ? primary : secondary, 0);
+        present();
+        return choice;
     }
     show_running();
     return 0;
@@ -377,12 +369,11 @@ static void draw_welcome(void) {
     frame("GeometricalOS Setup");
     diag_draw_build_id(8, 6, gfx_width() >= 900 ? 2 : 1);
     line(34, "Welcome to Setup", COL_BLACK);
-    line(58, "Enter continues. Exit restarts.", COL_NAVY);
+    line(58, "Press any key to continue. Esc restarts.", COL_NAVY);
     line(86, "Only an IDE disk can be erased,", COL_BLACK);
     line(104, "and only after you confirm its name.", COL_BLACK);
     line(132, "A Windows SSD is not that disk.", COL_BLACK);
     line(160, "No IDE disk: Start runs in memory.", COL_NAVY);
-    line(178, xhci_status_line(), COL_NAVY);
     draw_buttons("Continue", "Exit");
     present();
 }
@@ -714,24 +705,18 @@ static int ask_line(const char *marker, const char *heading, const char *prompt,
 int run_setup(void) {
     sound_startup();
     serial_write("SETUP: WELCOME\n");
-    uint32_t welcome_at = timer_ticks();
-    int diag_offered = 0;
     for (;;) {
         draw_welcome();
+        accept_any_key = 1;
         int c = 0;
         while (!c) {
             c = poll_choice("Continue", "Exit");
-            if (!diag_offered && !diag_was_shown() && input_byte_count() == 0 &&
-                (uint32_t)(timer_ticks() - welcome_at) >= 500u) {
-                diag_offered = 1;
-                diag_run();
-                draw_welcome();
-            }
             if (!c) {
                 cursor_restore();
                 cursor_draw(mouse_x, mouse_y);
             }
         }
+        accept_any_key = 0;
         if (c == 2) {
             serial_write("SETUP: CANCEL\n");
             return 1;

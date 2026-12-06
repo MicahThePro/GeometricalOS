@@ -12,7 +12,6 @@
 #include "recovery.h"
 #include "nvme.h"
 #include "gfx.h"
-#include "diag.h"
 #include "buildid.h"
 #include "memmap.h"
 #include "xhci.h"
@@ -134,7 +133,7 @@ static int boot_console(const BootInfo *bi, const AtaDisk *disk,
 
     boot_line(7, "NEXT", next, COL_WHITE);
     gfx_text(40, gfx_height() - 72,
-             "F8 opens recovery. D opens the hardware DIAG.",
+             "F8 opens recovery. Any other key continues.",
              COL_DKGRAY, COL_BLACK);
     gfx_text(40, gfx_height() - 52,
              "Startup continues in 5 seconds.",
@@ -144,19 +143,18 @@ static int boot_console(const BootInfo *bi, const AtaDisk *disk,
     /* Defer VMM display changes until the next screen can be painted. */
     uint32_t start = timer_ticks();
     int recovery = 0;
-    int open_diag = 0;
     while ((uint32_t)(timer_ticks() - start) < 500u) {
         input_poll();
         KeyEvent key;
+        int pressed = 0;
         while (input_key(&key)) {
             if (key.code == KEY_F8) recovery = 1;
-            if (key.code == 'd' || key.code == 'D') open_diag = 1;
+            pressed = 1;
         }
-        if (open_diag) break;
+        MouseEvent mouse;
+        if (input_mouse(&mouse)) pressed = 1;
+        if (pressed) break;
     }
-    if (open_diag || !bi->from_hdd) diag_run();
-    MouseEvent mouse;
-    while (input_mouse(&mouse)) {}
     return recovery;
 }
 
@@ -246,13 +244,6 @@ void kmain(void) {
                 reboot();
             }
             disk_use_nvme(0, 0);
-        }
-        int recovery_requested = boot_console(
-            bi, 0, BOOT_NOT_CHECKED, BOOT_NOT_CHECKED, "Starting the CD installer");
-        if (recovery_requested) {
-            AtaDisk none;
-            memset(&none, 0, sizeof(none));
-            recovery_boot_menu(bi, &none, BOOT_NOT_CHECKED, -1);
         }
         int setup_rc = run_setup();
         if (setup_rc != 2 && setup_rc != 3) reboot();
